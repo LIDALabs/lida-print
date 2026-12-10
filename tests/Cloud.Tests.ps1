@@ -17,7 +17,8 @@ Describe "Modo Nube: funciones puras" {
         # Copias identicas en los dos scripts (en el exe no comparten funciones).
         $script:sharedNames = @("Test-CloudLocalHost", "Get-CloudUrlCheck", "Get-CloudFailureKind", "Get-CloudConfigHint", "Get-CloudRequestHeaders")
         $monitorNames = $script:sharedNames + @("Test-CloudRetryable", "Get-CloudAgeSeconds", "Test-CloudJobExpired",
-            "Test-CloudKeepAliveDue", "Invoke-CloudKeepAlive", "Invoke-CloudBatch")
+            "Test-CloudKeepAliveDue", "Invoke-CloudKeepAlive", "Invoke-CloudBatch",
+            "Get-CloudOutputMode", "Get-CloudJsonFileName", "Test-CloudJsonContent", "Save-CloudJsonFile")
         foreach ($name in $monitorNames) { Invoke-Expression $script:monitorFns[$name] }
         Invoke-Expression $script:guiFns["Get-CloudTokenWarning"]
 
@@ -346,6 +347,40 @@ Describe "Modo Nube: cabeceras HTTP y persistencia" {
                 $args[0].Name -eq $name
             }, $true)
             $fn.Extent.Text | Should -Match 'Invoke-CloudRequest' -Because $name
+        }
+    }
+
+    Context "Modo Carpeta JSON" {
+        It "resuelve cloudOutputMode con print por defecto" {
+            Get-CloudOutputMode ([PSCustomObject]@{}) | Should -Be 'print'
+            Get-CloudOutputMode ([PSCustomObject]@{ cloudOutputMode = 'print' }) | Should -Be 'print'
+            Get-CloudOutputMode ([PSCustomObject]@{ cloudOutputMode = 'JSON_FOLDER' }) | Should -Be 'json_folder'
+            Get-CloudOutputMode ([PSCustomObject]@{ cloudOutputMode = 'otro' }) | Should -Be 'print'
+        }
+
+        It "normaliza nombres de archivo JSON sin colisiones" {
+            Get-CloudJsonFileName '42' 'F-00000017.pdf' | Should -Be 'job-42-F-00000017.json'
+            Get-CloudJsonFileName '7' 'NC-0001.PDF' | Should -Be 'job-7-NC-0001.json'
+            Get-CloudJsonFileName '9' '' | Should -Be 'job-9-trabajo.json'
+            Get-CloudJsonFileName '10' 'sub\dir\fac.pdf' | Should -Be 'job-10-fac.json'
+        }
+
+        It "valida contenido JSON" {
+            Test-CloudJsonContent '{"invoice_number":"F 00000017"}' | Should -BeTrue
+            Test-CloudJsonContent '' | Should -BeFalse
+            Test-CloudJsonContent 'not-json' | Should -BeFalse
+        }
+
+        It "guarda JSON de forma atomica sin dejar .tmp" {
+            $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lidaprint-json-" + [guid]::NewGuid().ToString('N'))
+            try {
+                $path = Save-CloudJsonFile $tmpDir 'job-1-F-00000017.json' '{"invoice_number":"F 00000017"}'
+                Test-Path -LiteralPath $path | Should -BeTrue
+                Test-Path -LiteralPath "$path.tmp" | Should -BeFalse
+                (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).invoice_number | Should -Be 'F 00000017'
+            } finally {
+                Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }

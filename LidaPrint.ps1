@@ -248,6 +248,28 @@ if ($script:runMode -eq "cloud" -and $script:cloudUrlCheck.Error) {
     Write-BootLog "Modo Nube: $($script:cloudUrlCheck.Error) Corrigela en la pestana Conexion del Configurator. - abortando" "ERROR"
     Start-Sleep 10; exit 1
 }
+function Get-CloudOutputMode {
+    param($cfg)
+    $m = ([string]$cfg.cloudOutputMode).Trim().ToLower()
+    if ($m -eq "json_folder") { return "json_folder" }
+    return "print"
+}
+$script:cloudOutputMode = Get-CloudOutputMode $config
+$script:cloudJsonFolder = ([string]$config.cloudJsonFolder).Trim()
+if ($script:runMode -eq "cloud" -and $script:cloudOutputMode -eq "json_folder") {
+    if (-not $script:cloudJsonFolder) {
+        Write-BootLog "Modo Nube (Carpeta JSON): falta configurar la carpeta de salida. Configurala en la pestana Conexion del Configurator. - abortando" "ERROR"
+        Start-Sleep 10; exit 1
+    }
+    if (-not (Test-Path -LiteralPath $script:cloudJsonFolder)) {
+        try {
+            New-Item -ItemType Directory -Path $script:cloudJsonFolder -Force | Out-Null
+        } catch {
+            Write-BootLog "Modo Nube (Carpeta JSON): no se pudo crear la carpeta '$($script:cloudJsonFolder)': $($_.Exception.Message) - abortando" "ERROR"
+            Start-Sleep 10; exit 1
+        }
+    }
+}
 
 # ===================== COLA DE WINDOWS =====================
 # LidaPrint no puede depender de una limpieza al iniciar: Windows carga el
@@ -1423,10 +1445,58 @@ function Complete-ExpiredCloudJob {
     return $true
 }
 
+function Get-CloudJsonFileName {
+    # Nombre saneado del archivo JSON para un trabajo en modo Carpeta JSON.
+    # Prefija job-<id>- para que dos trabajos nunca se sobrescriban entre si.
+    param([string]$jobId, [string]$filename)
+    $name = ""
+    try { $name = [System.IO.Path]::GetFileName(([string]$filename -replace '[<>|"*?\x00-\x1f]', '_')) } catch { $name = "" }
+    if (-not $name) { $name = "trabajo.json" }
+    if ($name.ToLower().EndsWith(".pdf")) { $name = $name.Substring(0, $name.Length - 4) + ".json" }
+    elseif (-not $name.ToLower().EndsWith(".json")) { $name += ".json" }
+    if ($name.Length -gt 100) { $name = $name.Substring($name.Length - 100) }
+    return "job-$jobId-$name"
+}
+
+function Test-CloudJsonContent {
+    # Valida que el cuerpo descargado sea un objeto JSON valido y no vacio.
+    param([string]$raw)
+    if (-not $raw -or -not $raw.Trim()) { return $false }
+    try {
+        $parsed = $raw | ConvertFrom-Json
+        return ($null -ne $parsed)
+    } catch {
+        return $false
+    }
+}
+
+function Save-CloudJsonFile {
+    # Escritura atomica (.tmp -> .json) en UTF-8 sin BOM para que el programa
+    # externo que vigila la carpeta nunca lea un JSON a medias.
+    param([string]$folder, [string]$fileName, [string]$rawJson)
+    if (-not (Test-Path -LiteralPath $folder)) {
+        New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    }
+    $finalPath = Join-Path $folder $fileName
+    $tmpPath = "$finalPath.tmp"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $rawJson, $utf8NoBom)
+        if (Test-Path -LiteralPath $finalPath) {
+            Remove-Item -LiteralPath $finalPath -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::Move($tmpPath, $finalPath)
+        return $finalPath
+    } catch {
+        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
 function Invoke-CloudJob {
-    # Descarga, valida, imprime y confirma UN trabajo. Si la descarga falla de
-    # forma transitoria LANZA: el trabajo sigue en la cola local y se reintenta
-    # en el proximo ciclo (hasta 5 veces; seguro porque aun no se imprimio).
+    # Descarga, valida, imprime (o guarda JSON en carpeta) y confirma UN trabajo.
+    # Si la descarga falla de forma transitoria LANZA: el trabajo sigue en la cola
+    # local y se reintenta en el proximo ciclo (hasta 5 veces).
     param($job)
     $id = [string]$job.id
     if ($id -notmatch '^\d+$') {
@@ -1442,6 +1512,61 @@ function Invoke-CloudJob {
             [void](Send-CloudAck $id $prev.status $prev.message)
         } else {
             Complete-CloudJob $id "error" "LidaPrint no pudo confirmar si se imprimio; revise el papel antes de reimprimir"
+        }
+        return
+    }
+
+    if ($script:cloudOutputMode -eq "json_folder") {
+        $jsonName = Get-CloudJsonFileName $id ([string]$job.filename)
+        $tempJson = Join-Path $script:tempDir $jsonName
+        if (Complete-ExpiredCloudJob $id $jsonName) { return }
+        if (-not $script:cloudAttempts.ContainsKey($id)) {
+            Write-Log "Nube (JSON): trabajo #$id recibido ($jsonName)" "INFO"
+        }
+        try {
+            [void](Invoke-CloudRequest -Method "GET" -Path "/job/$id/json" -TimeoutSec 60 -OutFile $tempJson)
+        } catch {
+            $err = $_
+            Remove-Item -LiteralPath $tempJson -Force -ErrorAction SilentlyContinue
+            $code = Get-CloudErrorCode $err
+            $detail = $err.Exception.Message
+            if (Test-CloudRetryable $code) {
+                $n = 1
+                if ($script:cloudAttempts.ContainsKey($id)) { $n = [int]$script:cloudAttempts[$id] + 1 }
+                $script:cloudAttempts[$id] = $n
+                if ($n -lt 5) {
+                    Write-Log "Nube (JSON): trabajo #${id}: fallo la descarga del JSON ($detail), intento $n/5; se reintenta" "WARN"
+                    $err.Exception.Data["CloudDownloadRetry"] = $true
+                    throw $err
+                }
+                Write-Log "Nube (JSON): trabajo #${id}: no se pudo descargar el JSON tras $n intentos ($detail)" "ERROR"
+                Complete-CloudJob $id "error" "No se pudo descargar el JSON tras $n intentos: $detail"
+                return
+            }
+            Write-Log "Nube (JSON): trabajo #${id}: Odoo nego la descarga del JSON ($detail)" "ERROR"
+            Complete-CloudJob $id "error" "Descarga del JSON rechazada: $detail"
+            return
+        }
+
+        $rawJson = ""
+        try { $rawJson = [System.IO.File]::ReadAllText($tempJson, [System.Text.Encoding]::UTF8) } catch { $rawJson = "" }
+        Remove-Item -LiteralPath $tempJson -Force -ErrorAction SilentlyContinue
+        if (-not (Test-CloudJsonContent $rawJson)) {
+            Write-Log "Nube (JSON): trabajo #$id rechazado: el archivo recibido no es un JSON valido ($jsonName)" "ERROR"
+            Complete-CloudJob $id "error" "El archivo recibido no es un JSON valido"
+            return
+        }
+        if (Complete-ExpiredCloudJob $id $jsonName) { return }
+
+        $script:cloudHandled[$id] = @{ status = "printing"; message = "" }
+        try {
+            $savedPath = Save-CloudJsonFile $script:cloudJsonFolder $jsonName $rawJson
+            Write-Log "Nube (JSON) #${id}: guardado en $savedPath" "OK"
+            Complete-CloudJob $id "done"
+        } catch {
+            $msg = "Error guardando JSON ${jsonName}: $($_.Exception.Message)"
+            Write-Log "Nube (JSON) #${id}: $msg" "ERROR"
+            Complete-CloudJob $id "error" $msg
         }
         return
     }
@@ -1577,7 +1702,8 @@ function Invoke-CloudLoop {
     $backoff = 0
     $unauthorizedCount = 0   # 401 seguidos: 60 s de espera, 300 s desde el tercero
     $nextPoll = $script:cloudDefaultPoll
-    $pollBody = @{ hostname = $env:COMPUTERNAME; version = $script:cloudVersion; printer = [string]$config.printer }
+    $reportedPrinter = if ($script:cloudOutputMode -eq "json_folder") { "JSON: $($script:cloudJsonFolder)" } else { [string]$config.printer }
+    $pollBody = @{ hostname = $env:COMPUTERNAME; version = $script:cloudVersion; printer = $reportedPrinter }
     while ($true) {
         $sleepSec = $nextPoll
         try {

@@ -32,5 +32,7 @@
     "cloudUrl": "",
     "cloudToken": "",
     "cloudDb": "",
-    "cloudPollSeconds": 3
+    "cloudPollSeconds": 3,
+    "cloudOutputMode": "print",
+    "cloudJsonFolder": ""
 }

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Configurador grafico para LidaPrint.
 .DESCRIPTION
@@ -42,6 +42,7 @@ function Load-Config {
         escposEnabled = $false; escposWidthMm = 64; escposHdpi = 158.75; escposVdpi = 72; escposDensity = 1
         escposLineSpacing = 16; escposThreshold = 170; escposAntialias = $true
         cloudUrl = ""; cloudToken = ""; cloudDb = ""; cloudPollSeconds = 3
+        cloudOutputMode = "print"; cloudJsonFolder = ""
     }
     $cfg = $null
     if (Test-Path $configPath) {
@@ -956,7 +957,7 @@ $nudPort.Add_ValueChanged($updateApiUrl)
 & $updateApiUrl
 
 # --- Panel Nube: esta PC consulta a Odoo por HTTPS ---
-$grpCloud = New-Group $tConn "Nube (Odoo en un VPS o en internet)" $panelY 7
+$grpCloud = New-Group $tConn "Nube (Odoo en un VPS o en internet)" $panelY 9
 [void](Add-Label $grpCloud "URL de Odoo:" 0)
 
 $txtCloudUrl = New-Object System.Windows.Forms.TextBox
@@ -1008,6 +1009,35 @@ $lblCloudHint = New-Object System.Windows.Forms.Label
 $lblCloudHint.Text = "Token: en Odoo (administrador), Ajustes > API de integracion > LidaPrint > Equipos LidaPrint."
 Add-Ctl $grpCloud $lblCloudHint 6 $L_LX1 $L_FULL
 $lblCloudHint.AutoEllipsis = $true
+
+$chkCloudJsonFolder = New-Object System.Windows.Forms.CheckBox
+$chkCloudJsonFolder.Text = "Guardar JSON de factura en carpeta (para impresora externa)"
+$chkCloudJsonFolder.Checked = (([string]$config.cloudOutputMode).Trim().ToLower() -eq "json_folder")
+Add-Ctl $grpCloud $chkCloudJsonFolder 7 $L_LX1 $L_FULL
+
+[void](Add-Label $grpCloud "Carpeta JSON:" 8)
+$txtCloudJsonFolder = New-Object System.Windows.Forms.TextBox
+$txtCloudJsonFolder.Text = [string]$config.cloudJsonFolder
+$txtCloudJsonFolder.Enabled = $chkCloudJsonFolder.Checked
+Add-Ctl $grpCloud $txtCloudJsonFolder 8 $L_CX1 340
+
+$btnBrowseCloudJson = New-Object System.Windows.Forms.Button
+$btnBrowseCloudJson.Text = "Explorar..."
+$btnBrowseCloudJson.Enabled = $chkCloudJsonFolder.Checked
+$btnBrowseCloudJson.Add_Click({
+    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fbd.Description = "Carpeta donde LidaPrint guardara los archivos JSON de facturas"
+    if ($txtCloudJsonFolder.Text -and (Test-Path -LiteralPath $txtCloudJsonFolder.Text)) {
+        $fbd.SelectedPath = $txtCloudJsonFolder.Text
+    }
+    if ($fbd.ShowDialog() -eq "OK") { $txtCloudJsonFolder.Text = $fbd.SelectedPath }
+})
+Add-Ctl $grpCloud $btnBrowseCloudJson 8 498 80
+
+$chkCloudJsonFolder.Add_CheckedChanged({
+    $txtCloudJsonFolder.Enabled = $chkCloudJsonFolder.Checked
+    $btnBrowseCloudJson.Enabled = $chkCloudJsonFolder.Checked
+})
 
 $btnCloudTest.Add_Click({
     # GET /ping con los valores escritos en el formulario (sin guardar).
@@ -1971,6 +2001,9 @@ $btnSave.Add_Click({
         if (-not $txtCloudToken.Text.Trim()) {
             [System.Windows.Forms.MessageBox]::Show("Modo Nube: falta el token.`n`nLo genera un administrador de Odoo en Ajustes > API de integracion > LidaPrint > Equipos LidaPrint (o en Facturacion > Configuracion > Equipos LidaPrint): abrir el equipo y pulsar Generar token. Pegalo en la pestana Conexion.", "Error", "OK", "Error"); return
         }
+        if ($chkCloudJsonFolder.Checked -and -not $txtCloudJsonFolder.Text.Trim()) {
+            [System.Windows.Forms.MessageBox]::Show("Modo Nube (Carpeta JSON): selecciona la carpeta donde se guardaran los archivos JSON.", "Error", "OK", "Error"); return
+        }
         # Avisos que no bloquean: URL con ruta (se guarda sin ella), http:// en
         # la red local y un token con un formato distinto del que genera Odoo.
         $cloudWarns = @()
@@ -2022,6 +2055,8 @@ $btnSave.Add_Click({
         cloudToken       = $txtCloudToken.Text.Trim()
         cloudDb          = $txtCloudDb.Text.Trim()
         cloudPollSeconds = [int]$nudCloudPoll.Value
+        cloudOutputMode  = if ($chkCloudJsonFolder.Checked) { "json_folder" } else { "print" }
+        cloudJsonFolder  = $txtCloudJsonFolder.Text.Trim()
         escposEnabled     = $chkEscpos.Checked
         escposWidthMm     = [decimal]$nudEscWidth.Value
         escposHdpi        = [decimal]$nudEscHdpi.Value
@@ -2035,14 +2070,16 @@ $btnSave.Add_Click({
     # Aplicar antes de reiniciar el monitor. El cambio es persistente en
     # Windows, asi el spooler tampoco reanuda el trabajo durante el proximo
     # arranque, cuando LidaPrint aun no tiene sesion iniciada.
-    $oldJobs = Remove-LidaStalePrinterJobs ([string]$newConfig.printer)
-    $directResult = Set-LidaPrinterDirectMode ([string]$newConfig.printer)
-    if (-not $directResult.Success) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "$($directResult.Message).`n`nAcepta la confirmacion UAC si Windows la muestra, o activa manualmente 'Imprimir directamente en la impresora' en Propiedades de la impresora y vuelve a Guardar. Si la opcion esta deshabilitada, el controlador no permite este modo.",
-            "No se pudo configurar la cola", "OK", "Error"
-        ) | Out-Null
-        return
+    if (-not ($mode -eq "cloud" -and $chkCloudJsonFolder.Checked)) {
+        $oldJobs = Remove-LidaStalePrinterJobs ([string]$newConfig.printer)
+        $directResult = Set-LidaPrinterDirectMode ([string]$newConfig.printer)
+        if (-not $directResult.Success) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "$($directResult.Message).`n`nAcepta la confirmacion UAC si Windows la muestra, o activa manualmente 'Imprimir directamente en la impresora' en Propiedades de la impresora y vuelve a Guardar. Si la opcion esta deshabilitada, el controlador no permite este modo.",
+                "No se pudo configurar la cola", "OK", "Error"
+            ) | Out-Null
+            return
+        }
     }
     Save-Config $newConfig
 
