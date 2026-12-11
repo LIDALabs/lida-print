@@ -267,7 +267,7 @@ Describe "Modo Nube: cabeceras HTTP y persistencia" {
             (Join-Path $script:repoRoot 'LidaPrint.ps1'), [ref]$null, [ref]$null)
         foreach ($ast in @($script:guiAst, $script:monitorAst)) {
             foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
-                if ($fn.Name -in @('Load-Config', 'Get-LidaPrintMode', 'Get-CloudRequestHeaders', 'Invoke-CloudRequest')) {
+                if ($fn.Name -in @('Load-Config', 'Get-LidaPrintMode', 'Get-CloudRequestHeaders', 'Invoke-CloudRequest', 'Get-CloudOutputMode', 'Get-CloudJsonFileName', 'Test-CloudJsonContent', 'Save-CloudJsonFile')) {
                     Invoke-Expression $fn.Extent.Text
                 }
             }
